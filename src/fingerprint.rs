@@ -10,9 +10,9 @@ use std::{
     fs::{self, remove_dir_all, remove_file, File},
     hash::{Hash, Hasher, SipHasher},
     io::prelude::*,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use walkdir::{DirEntry, WalkDir};
 
@@ -435,6 +435,119 @@ pub fn hash_toolchains(rust_versions: Option<&Vec<String>>) -> Result<HashSet<u6
     Ok(hashed_versions)
 }
 
+/// Cargo 1.100+ stores each build unit under
+/// `<profile>/build/<crate>/<16-hex-hash>/{fingerprint,out}` instead of
+/// `deps/`, `build/<crate>-<hash>/` and `.fingerprint/<crate>-<hash>/`.
+fn is_new_layout_fingerprint_dir(entry: &DirEntry) -> bool {
+    if !entry.file_type().is_dir() || entry.file_name() != "fingerprint" {
+        return false;
+    }
+    let Some(unit) = entry.path().parent() else {
+        return false;
+    };
+    let is_hash = unit
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.len() == 16 && n.chars().all(|c| c.is_ascii_hexdigit()));
+    let is_build_dir = unit
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "build");
+    is_hash && is_build_dir
+}
+
+/// Unit directories (`build/<crate>/<hash>`) of the new layout under `dir`.
+fn lookup_new_layout_units(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    WalkDir::new(dir)
+        .min_depth(1)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+        .filter(is_new_layout_fingerprint_dir)
+        .filter_map(|entry| entry.path().parent().map(Path::to_path_buf))
+}
+
+/// Time since the unit was last built. Uses the newest mtime in its fingerprint
+/// dir (`invoked.timestamp` is rewritten on every build); atime is unreliable.
+fn unit_last_used(unit: &Path) -> Duration {
+    let mut newest = SystemTime::UNIX_EPOCH;
+    if let Ok(entries) = fs::read_dir(unit.join("fingerprint")) {
+        for entry in entries.flatten() {
+            if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+                if modified > newest {
+                    newest = modified;
+                }
+            }
+        }
+    }
+    SystemTime::now()
+        .duration_since(newest)
+        .unwrap_or(Duration::from_secs(0))
+}
+
+fn remove_unit(unit: &Path, dry_run: bool) -> u64 {
+    let size = total_disk_space_dir(unit);
+    if dry_run {
+        debug!("Would remove: {:?}", unit);
+    } else {
+        match remove_dir_all(unit) {
+            Ok(_) => debug!("Successfully removed: {:?}", unit),
+            Err(e) => warn!("Failed to remove: {:?} {}", unit, e),
+        }
+    }
+    size
+}
+
+fn remove_new_layout_not_built_with(
+    dir: &Path,
+    toolchains: &HashSet<u64>,
+    dry_run: bool,
+) -> u64 {
+    let mut total = 0;
+    for unit in lookup_new_layout_units(dir) {
+        let keep = Fingerprint::load(&unit.join("fingerprint"))
+            .map(|f| toolchains.contains(&f.rustc))
+            // Keep unknown units rather than deleting something we can't read.
+            .unwrap_or(true);
+        if !keep {
+            total += remove_unit(&unit, dry_run);
+        }
+    }
+    total
+}
+
+fn remove_new_layout_older_than(dir: &Path, keep_duration: &Duration, dry_run: bool) -> u64 {
+    let mut total = 0;
+    for unit in lookup_new_layout_units(dir) {
+        if unit_last_used(&unit) >= *keep_duration {
+            total += remove_unit(&unit, dry_run);
+        }
+    }
+    total
+}
+
+fn remove_new_layout_until_fits(dir: &Path, target_size: u64, dry_run: bool) -> u64 {
+    let starting_size = total_disk_space_dir(dir);
+    if starting_size <= target_size {
+        return 0;
+    }
+    let size_to_remove = starting_size - target_size;
+    let mut units: Vec<(Duration, u64, PathBuf)> = lookup_new_layout_units(dir)
+        .map(|unit| (unit_last_used(&unit), total_disk_space_dir(&unit), unit))
+        .collect();
+    // Same greedy order as the legacy layout: oldest units first.
+    units.sort();
+    let mut removed = 0u64;
+    let mut total = 0;
+    for (_, size, unit) in units.into_iter().rev() {
+        if removed + size < size_to_remove {
+            removed += size;
+            total += remove_unit(&unit, dry_run);
+        }
+    }
+    total
+}
+
 pub fn remove_not_built_with(
     dir: &Path,
     hashed_rust_version_to_keep: &HashSet<u64>,
@@ -448,6 +561,7 @@ pub fn remove_not_built_with(
         total_disk_space +=
             remove_not_built_with_in_a_profile(path.parent().unwrap(), &keep, dry_run)?;
     }
+    total_disk_space += remove_new_layout_not_built_with(dir, hashed_rust_version_to_keep, dry_run);
     Ok(total_disk_space)
 }
 
@@ -469,6 +583,8 @@ pub fn remove_older_than(
         total_disk_space +=
             remove_not_built_with_in_a_profile(path.parent().unwrap(), &keep, dry_run)?;
     }
+
+    total_disk_space += remove_new_layout_older_than(path, keep_duration, dry_run);
 
     Ok(total_disk_space)
 }
@@ -534,12 +650,48 @@ pub fn remove_older_until_fits(path: &Path, target_size: u64, dry_run: bool) -> 
             remove_not_built_with_in_a_profile(fing.parent().unwrap(), &keep, dry_run)?;
     }
 
+    total_disk_space += remove_new_layout_until_fits(path, target_size, dry_run);
+
     Ok(total_disk_space)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_custom_toolchain;
+    use super::{is_custom_toolchain, lookup_new_layout_units, remove_new_layout_older_than};
+    use std::fs;
+    use std::time::Duration;
+
+    #[test]
+    fn test_new_layout_sweep() {
+        let root = std::env::temp_dir().join(format!(
+            "cargo-sweep-new-layout-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let unit = root.join("debug/build/foo/0123456789abcdef");
+        fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        fs::create_dir_all(unit.join("out")).unwrap();
+        fs::write(unit.join("fingerprint/invoked.timestamp"), "ts").unwrap();
+        fs::write(unit.join("out/libfoo.rlib"), vec![0u8; 42]).unwrap();
+        // Not a new-layout unit: missing hash dir.
+        fs::create_dir_all(root.join("debug/build/bar/out")).unwrap();
+
+        let units: Vec<_> = lookup_new_layout_units(&root).collect();
+        assert_eq!(units, vec![unit.clone()]);
+
+        // Keep everything when the threshold is far in the future.
+        let cleaned = remove_new_layout_older_than(&root, &Duration::from_secs(86_400), true);
+        assert_eq!(cleaned, 0);
+        assert!(unit.exists());
+
+        // `--all` (0 duration) removes the unit dir.
+        let cleaned = remove_new_layout_older_than(&root, &Duration::ZERO, false);
+        assert_eq!(cleaned, 44);
+        assert!(!unit.exists());
+        assert!(root.join("debug/build/bar").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn test_custom_toolchain() {
